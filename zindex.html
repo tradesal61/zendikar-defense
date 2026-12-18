@@ -1,0 +1,616 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>Zendikar Defense — v1 Playable Prototype</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; user-select: none; -webkit-user-select: none; }
+    html, body {
+      width: 100%; height: 100%; overflow: hidden;
+      background: #140c0a; color: #f4ece6;
+      font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+    }
+    canvas { display: block; width: 100vw; height: 100vh; touch-action: none; }
+    #hud {
+      position: fixed; top: 12px; left: 16px; right: 16px;
+      display: flex; justify-content: space-between; align-items: center;
+      pointer-events: none; font-size: 14px; font-weight: 600;
+      text-shadow: 0 1px 3px rgba(0,0,0,0.85);
+    }
+    .pill {
+      background: rgba(24, 14, 12, 0.78);
+      border: 1px solid rgba(235, 130, 80, 0.35);
+      padding: 6px 12px; border-radius: 8px;
+      display: flex; gap: 14px; align-items: center;
+    }
+    .bar-wrap { width: 130px; height: 10px; background: #2c1a16; border-radius: 5px; overflow: hidden; }
+    .bar-fill { height: 100%; transition: width 0.08s linear; }
+    #doorBar { background: #38bdf8; }
+    #hpBar { background: #4ade80; }
+    #banner {
+      position: fixed; inset: 0; display: none;
+      align-items: center; justify-content: center; flex-direction: column;
+      background: rgba(12, 7, 6, 0.78); gap: 14px; text-align: center;
+    }
+    #banner h1 { font-size: 28px; letter-spacing: 0.5px; }
+    #banner button {
+      pointer-events: auto; padding: 10px 22px; font-size: 15px; font-weight: 700;
+      border: none; border-radius: 8px; background: #ea580c; color: #fff; cursor: pointer;
+    }
+  </style>
+</head>
+<body>
+  <div id="hud">
+    <div class="pill">
+      <span>Planeswalker HP</span>
+      <div class="bar-wrap"><div id="hpBar" class="bar-fill" style="width:100%"></div></div>
+      <span>Blast Door</span>
+      <div class="bar-wrap"><div id="doorBar" class="bar-fill" style="width:100%"></div></div>
+    </div>
+    <div class="pill">
+      <span id="waveInfo">Wave 1 · 45.0s</span>
+      <span id="spawnInfo">Goblins: 16</span>
+      <span id="inputMode">Input: Touch / KB+Mouse</span>
+    </div>
+  </div>
+  <canvas id="game"></canvas>
+  <div id="banner">
+    <h1 id="bannerTitle">Wave Complete</h1>
+    <p id="bannerSub">The Bunker Blast Door held against the Zendikar Goblin breach.</p>
+    <button id="restartBtn">Restart Wave 1</button>
+  </div>
+
+<script>
+(() => {
+  const canvas = document.getElementById('game');
+  const ctx = canvas.getContext('2d');
+
+  // --- Arena Geometry Constants (64m x 48m Zendikar Canyon Basin) ---
+  const ARENA = {
+    halfW: 32,   // 64m wide (-32 to +32)
+    halfH: 24,   // 48m deep (-24 to +24; North = -Y on screen, South = +Y)
+    wallMargin: 6,
+    blastDoor: { x: 0, y: -20, w: 8, h: 4, maxHp: 2500 },
+    turrets: [ { x: -7, y: -19, cooldown: 0 }, { x: 7, y: -19, cooldown: 0 } ],
+    pillars: [
+      { x: -9, y: -7, w: 3, h: 3 },
+      { x:  9, y: -7, w: 3, h: 3 },
+      { x: -9, y:  7, w: 3, h: 3 },
+      { x:  9, y:  7, w: 3, h: 3 }
+    ],
+    spawners: [
+      { name: 'South Canyon Mouth', x:   0, y: 22, count: 8 },
+      { name: 'West Ravine Breach', x: -30, y:  4, count: 4 },
+      { name: 'East Scree Chute',   x:  30, y:  4, count: 4 }
+    ],
+    roilNodes: [
+      { x: -12, y: -3, r: 4 },
+      { x:  12, y: -3, r: 4 },
+      { x:   0, y: 10, r: 4 }
+    ]
+  };
+
+  // --- Game State ---
+  let state;
+  function resetGame() {
+    const spawnQueue = [];
+    ARENA.spawners.forEach((sp, idx) => {
+      for (let i = 0; i < sp.count; i++) {
+        // Stagger 16 Goblins across the first 32s of the 45s wave
+        const delay = 0.8 + (i * 3.8) + idx * 0.9;
+        spawnQueue.push({ delay, x: sp.x, y: sp.y });
+      }
+    });
+    spawnQueue.sort((a, b) => a.delay - b.delay);
+
+    state = {
+      time: 0,
+      waveDuration: 45,
+      over: false,
+      doorHp: ARENA.blastDoor.maxHp,
+      player: {
+        x: 0, y: -8, r: 0.9,
+        hp: 100, maxHp: 100,
+        speed: 11.5,
+        aimAngle: Math.PI / 2,
+        fireCooldown: 0,
+        dashCooldown: 0,
+        dashTimer: 0
+      },
+      enemies: [],
+      bullets: [],
+      spawnQueue,
+      roilCycle: 0, // 0..15s: 0-8 idle, 8-10 telegraph (2s), 10-15 active (5s)
+      keys: {},
+      mouse: { x: 0, y: 0, down: false, active: false },
+      sticks: {
+        left:  { id: null, ox: 0, oy: 0, dx: 0, dy: 0 },
+        right: { id: null, ox: 0, oy: 0, dx: 0, dy: 0 }
+      },
+      gamepadIndex: null
+    };
+    document.getElementById('banner').style.display = 'none';
+  }
+
+  // --- Viewport Projection (World Meters -> Screen Pixels) ---
+  let scale = 16, offsetX = 0, offsetY = 0;
+  function resize() {
+    const dpr = window.devicePixelRatio || 1;
+    canvas.width = window.innerWidth * dpr;
+    canvas.height = window.innerHeight * dpr;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    const totalW = (ARENA.halfW + ARENA.wallMargin) * 2;
+    const totalH = (ARENA.halfH + ARENA.wallMargin) * 2;
+    scale = Math.min(window.innerWidth / totalW, window.innerHeight / totalH);
+    offsetX = window.innerWidth / 2;
+    offsetY = window.innerHeight / 2;
+  }
+  window.addEventListener('resize', resize);
+  resize();
+
+  const toScreenX = wx => offsetX + wx * scale;
+  const toScreenY = wy => offsetY + wy * scale;
+  const toWorldX  = sx => (sx - offsetX) / scale;
+  const toWorldY  = sy => (sy - offsetY) / scale;
+
+  // --- Input Handling: Keyboard/Mouse, Dual Virtual Touch Sticks, & Gamepad API ---
+  window.addEventListener('keydown', e => {
+    state.keys[e.code] = true;
+    if (e.code === 'Space') triggerDash();
+  });
+  window.addEventListener('keyup', e => { state.keys[e.code] = false; });
+
+  canvas.addEventListener('mousemove', e => {
+    state.mouse.x = e.clientX;
+    state.mouse.y = e.clientY;
+    state.mouse.active = true;
+  });
+  canvas.addEventListener('mousedown', e => {
+    if (e.button === 0) state.mouse.down = true;
+    if (e.button === 2) triggerDash();
+  });
+  window.addEventListener('mouseup', () => { state.mouse.down = false; });
+  canvas.addEventListener('contextmenu', e => e.preventDefault());
+
+  // Dual Virtual Thumbsticks for Mobile / Tablet Touch
+  const STICK_MAX_R = 54;
+  canvas.addEventListener('touchstart', e => {
+    e.preventDefault();
+    state.mouse.active = false;
+    for (const t of e.changedTouches) {
+      const isLeft = t.clientX < window.innerWidth * 0.5;
+      const stick = isLeft ? state.sticks.left : state.sticks.right;
+      if (stick.id === null) {
+        stick.id = t.identifier;
+        stick.ox = t.clientX;
+        stick.oy = t.clientY;
+        stick.dx = 0;
+        stick.dy = 0;
+      }
+    }
+  }, { passive: false });
+
+  canvas.addEventListener('touchmove', e => {
+    e.preventDefault();
+    for (const t of e.changedTouches) {
+      for (const side of ['left', 'right']) {
+        const s = state.sticks[side];
+        if (s.id === t.identifier) {
+          const rx = t.clientX - s.ox;
+          const ry = t.clientY - s.oy;
+          const dist = Math.hypot(rx, ry);
+          const clamped = Math.min(dist, STICK_MAX_R);
+          const ang = Math.atan2(ry, rx);
+          s.dx = dist > 6 ? (Math.cos(ang) * clamped) / STICK_MAX_R : 0;
+          s.dy = dist > 6 ? (Math.sin(ang) * clamped) / STICK_MAX_R : 0;
+        }
+      }
+    }
+  }, { passive: false });
+
+  const endTouch = e => {
+    for (const t of e.changedTouches) {
+      for (const side of ['left', 'right']) {
+        const s = state.sticks[side];
+        if (s.id === t.identifier) {
+          s.id = null; s.dx = 0; s.dy = 0;
+        }
+      }
+    }
+  };
+  canvas.addEventListener('touchend', endTouch);
+  canvas.addEventListener('touchcancel', endTouch);
+
+  // Hardware Controller Support (Xbox / DualSense / Backbone / Razer Kishi)
+  window.addEventListener('gamepadconnected', e => { state.gamepadIndex = e.gamepad.index; });
+  window.addEventListener('gamepaddisconnected', e => {
+    if (state.gamepadIndex === e.gamepad.index) state.gamepadIndex = null;
+  });
+
+  function readTwinStickInput() {
+    let moveX = 0, moveY = 0, aimX = 0, aimY = 0, firing = false;
+    let sourceLabel = 'Touch / KB+Mouse';
+
+    // 1. Keyboard + Mouse
+    if (state.keys['KeyW'] || state.keys['ArrowUp'])    moveY -= 1;
+    if (state.keys['KeyS'] || state.keys['ArrowDown'])  moveY += 1;
+    if (state.keys['KeyA'] || state.keys['ArrowLeft'])  moveX -= 1;
+    if (state.keys['KeyD'] || state.keys['ArrowRight']) moveX += 1;
+    if (moveX || moveY) {
+      const len = Math.hypot(moveX, moveY);
+      moveX /= len; moveY /= len;
+    }
+    if (state.mouse.active) {
+      const wx = toWorldX(state.mouse.x);
+      const wy = toWorldY(state.mouse.y);
+      aimX = wx - state.player.x;
+      aimY = wy - state.player.y;
+      const len = Math.hypot(aimX, aimY) || 1;
+      aimX /= len; aimY /= len;
+      firing = state.mouse.down;
+    }
+
+    // 2. Touch Virtual Sticks
+    if (state.sticks.left.id !== null) {
+      moveX = state.sticks.left.dx;
+      moveY = state.sticks.left.dy;
+      sourceLabel = 'Touch Twin-Stick';
+    }
+    if (state.sticks.right.id !== null) {
+      aimX = state.sticks.right.dx;
+      aimY = state.sticks.right.dy;
+      if (Math.hypot(aimX, aimY) > 0.22) firing = true;
+      sourceLabel = 'Touch Twin-Stick';
+    }
+
+    // 3. Hardware Gamepad (Standard Mapping: Axes 0/1 Left Stick, Axes 2/3 Right Stick, RT=7, RB=5, A=0)
+    const pads = navigator.getGamepads ? navigator.getGamepads() : [];
+    const gp = state.gamepadIndex !== null ? pads[state.gamepadIndex] : pads[0];
+    if (gp) {
+      sourceLabel = `Controller (${gp.id.slice(0, 18)})`;
+      const deadzone = 0.16;
+      const lx = Math.abs(gp.axes[0]) > deadzone ? gp.axes[0] : 0;
+      const ly = Math.abs(gp.axes[1]) > deadzone ? gp.axes[1] : 0;
+      const rx = Math.abs(gp.axes[2]) > deadzone ? gp.axes[2] : 0;
+      const ry = Math.abs(gp.axes[3]) > deadzone ? gp.axes[3] : 0;
+      if (lx || ly) { moveX = lx; moveY = ly; }
+      if (rx || ry) {
+        aimX = rx; aimY = ry;
+        if (Math.hypot(rx, ry) > 0.35) firing = true;
+      }
+      if (gp.buttons[7]?.pressed || gp.buttons[5]?.pressed) firing = true;
+      if (gp.buttons[0]?.pressed || gp.buttons[4]?.pressed) triggerDash();
+    }
+
+    document.getElementById('inputMode').textContent = `Input: ${sourceLabel}`;
+    return { moveX, moveY, aimX, aimY, firing };
+  }
+
+  function triggerDash() {
+    if (state.player.dashCooldown <= 0 && !state.over) {
+      state.player.dashTimer = 0.16;
+      state.player.dashCooldown = 1.35;
+    }
+  }
+
+  // --- Collision Helpers ---
+  function resolveCircleBox(ent, box) {
+    const hw = box.w / 2, hh = box.h / 2;
+    const cx = Math.max(box.x - hw, Math.min(ent.x, box.x + hw));
+    const cy = Math.max(box.y - hh, Math.min(ent.y, box.y + hh));
+    const dx = ent.x - cx, dy = ent.y - cy;
+    const dist = Math.hypot(dx, dy);
+    if (dist < ent.r && dist > 0.0001) {
+      const push = ent.r - dist;
+      ent.x += (dx / dist) * push;
+      ent.y += (dy / dist) * push;
+    }
+  }
+
+  function isInActiveRoil(x, y) {
+    if (state.roilCycle < 10) return false; // Erupts from 10s..15s of every 15s cycle
+    return ARENA.roilNodes.some(n => Math.hypot(x - n.x, y - n.y) <= n.r);
+  }
+
+  function fireBullet(x, y, angle, speed, damage, friendly) {
+    state.bullets.push({
+      x, y,
+      vx: Math.cos(angle) * speed,
+      vy: Math.sin(angle) * speed,
+      r: friendly ? 0.28 : 0.24,
+      damage,
+      friendly,
+      life: 1.6
+    });
+  }
+
+  // --- Simulation Step ---
+  function update(dt) {
+    if (state.over) return;
+    state.time += dt;
+    state.roilCycle = state.time % 15;
+
+    // 1. Spawn scheduled Zendikar Goblins from the 3 Rift Gates
+    while (state.spawnQueue.length && state.spawnQueue[0].delay <= state.time) {
+      const sp = state.spawnQueue.shift();
+      state.enemies.push({
+        x: sp.x + (Math.random() - 0.5) * 1.5,
+        y: sp.y + (Math.random() - 0.5) * 1.5,
+        r: 0.75,
+        hp: 45, maxHp: 45,
+        speed: 6.2 + Math.random() * 1.1,
+        attackCooldown: 0
+      });
+    }
+
+    // 2. Player Twin-Stick Movement & Firing
+    const p = state.player;
+    const inp = readTwinStickInput();
+    p.fireCooldown = Math.max(0, p.fireCooldown - dt);
+    p.dashCooldown = Math.max(0, p.dashCooldown - dt);
+    p.dashTimer    = Math.max(0, p.dashTimer - dt);
+
+    const playerSlow = isInActiveRoil(p.x, p.y) ? 0.6 : 1.0;
+    if (isInActiveRoil(p.x, p.y)) p.hp = Math.max(0, p.hp - 12 * dt);
+
+    const speedMult = (p.dashTimer > 0 ? 2.5 : 1.0) * playerSlow;
+    p.x += inp.moveX * p.speed * speedMult * dt;
+    p.y += inp.moveY * p.speed * speedMult * dt;
+
+    // Clamp to 64m x 48m canyon floor & resolve Hedron Pillar / Blast Door collisions
+    p.x = Math.max(-ARENA.halfW + p.r, Math.min(ARENA.halfW - p.r, p.x));
+    p.y = Math.max(-ARENA.halfH + p.r, Math.min(ARENA.halfH - p.r, p.y));
+    ARENA.pillars.forEach(pil => resolveCircleBox(p, pil));
+    resolveCircleBox(p, ARENA.blastDoor);
+
+    if (Math.hypot(inp.aimX, inp.aimY) > 0.1) {
+      p.aimAngle = Math.atan2(inp.aimY, inp.aimX);
+    }
+    if (inp.firing && p.fireCooldown <= 0) {
+      fireBullet(p.x + Math.cos(p.aimAngle) * 1.1, p.y + Math.sin(p.aimAngle) * 1.1, p.aimAngle, 34, 18, true);
+      p.fireCooldown = 0.14;
+    }
+
+    // 3. Bunker Flanking Turrets auto-fire on nearest Goblin in sight
+    ARENA.turrets.forEach(t => {
+      t.cooldown = Math.max(0, t.cooldown - dt);
+      if (t.cooldown <= 0 && state.enemies.length) {
+        let best = null, bestD = 26;
+        for (const e of state.enemies) {
+          const d = Math.hypot(e.x - t.x, e.y - t.y);
+          if (d < bestD) { bestD = d; best = e; }
+        }
+        if (best) {
+          fireBullet(t.x, t.y, Math.atan2(best.y - t.y, best.x - t.x), 30, 12, true);
+          t.cooldown = 0.65;
+        }
+      }
+    });
+
+    // 4. Enemy AI (Advance to Bunker Blast Door Apron or Aggro Nearby Planeswalker)
+    for (let i = state.enemies.length - 1; i >= 0; i--) {
+      const e = state.enemies[i];
+      e.attackCooldown = Math.max(0, e.attackCooldown - dt);
+
+      const inRoil = isInActiveRoil(e.x, e.y);
+      if (inRoil) e.hp -= 12 * dt;
+
+      const distToPlayer = Math.hypot(p.x - e.x, p.y - e.y);
+      const targetX = distToPlayer < 8.5 ? p.x : 0;
+      const targetY = distToPlayer < 8.5 ? p.y : -17.2; // Blast Door breach apron
+
+      const ang = Math.atan2(targetY - e.y, targetX - e.x);
+      const spd = e.speed * (inRoil ? 0.6 : 1.0);
+      e.x += Math.cos(ang) * spd * dt;
+      e.y += Math.sin(ang) * spd * dt;
+
+      ARENA.pillars.forEach(pil => resolveCircleBox(e, pil));
+      resolveCircleBox(e, ARENA.blastDoor);
+
+      // Melee strike against Planeswalker or Bunker Blast Door
+      if (distToPlayer <= p.r + e.r + 0.3 && e.attackCooldown <= 0) {
+        p.hp = Math.max(0, p.hp - 10);
+        e.attackCooldown = 1.0;
+      } else if (Math.abs(e.x) <= 4.5 && e.y <= -16.8 && e.attackCooldown <= 0) {
+        state.doorHp = Math.max(0, state.doorHp - 35);
+        e.attackCooldown = 1.1;
+      }
+
+      if (e.hp <= 0) state.enemies.splice(i, 1);
+    }
+
+    // 5. Projectiles
+    for (let i = state.bullets.length - 1; i >= 0; i--) {
+      const b = state.bullets[i];
+      b.x += b.vx * dt;
+      b.y += b.vy * dt;
+      b.life -= dt;
+
+      // Hit Hedron Pillars or Arena Walls
+      const hitWall = Math.abs(b.x) > ARENA.halfW || Math.abs(b.y) > ARENA.halfH;
+      const hitPillar = ARENA.pillars.some(pil =>
+        Math.abs(b.x - pil.x) <= pil.w / 2 && Math.abs(b.y - pil.y) <= pil.h / 2
+      );
+      if (hitWall || hitPillar || b.life <= 0) {
+        state.bullets.splice(i, 1);
+        continue;
+      }
+
+      if (b.friendly) {
+        for (const e of state.enemies) {
+          if (Math.hypot(b.x - e.x, b.y - e.y) <= b.r + e.r) {
+            e.hp -= b.damage;
+            state.bullets.splice(i, 1);
+            break;
+          }
+        }
+      }
+    }
+
+    // 6. Win / Loss Check
+    const remainingGoblins = state.spawnQueue.length + state.enemies.length;
+    if (p.hp <= 0 || state.doorHp <= 0) {
+      endWave(false, p.hp <= 0 ? 'Planeswalker Down!' : 'Bunker Blast Door Breached!');
+    } else if (remainingGoblins === 0 || state.time >= state.waveDuration) {
+      endWave(true, 'Zendikar Wave 1 Cleared!');
+    }
+
+    // Update HUD
+    document.getElementById('hpBar').style.width = `${(p.hp / p.maxHp) * 100}%`;
+    document.getElementById('doorBar').style.width = `${(state.doorHp / ARENA.blastDoor.maxHp) * 100}%`;
+    document.getElementById('waveInfo').textContent = `Wave 1 · ${Math.max(0, state.waveDuration - state.time).toFixed(1)}s`;
+    document.getElementById('spawnInfo').textContent = `Goblins Left: ${remainingGoblins}`;
+  }
+
+  function endWave(won, title) {
+    state.over = true;
+    document.getElementById('bannerTitle').textContent = title;
+    document.getElementById('bannerSub').textContent = won
+      ? `Blast Door Integrity: ${Math.ceil(state.doorHp)} / ${ARENA.blastDoor.maxHp} HP`
+      : 'Press Restart to defend the canyon outpost again.';
+    document.getElementById('banner').style.display = 'flex';
+  }
+  document.getElementById('restartBtn').addEventListener('click', resetGame);
+
+  // --- Render Pass ---
+  function draw() {
+    ctx.fillStyle = '#140c0a';
+    ctx.fillRect(0, 0, window.innerWidth, window.innerHeight);
+
+    // Canyon Basin Floor (64m x 48m)
+    const fx = toScreenX(-ARENA.halfW), fy = toScreenY(-ARENA.halfH);
+    const fw = ARENA.halfW * 2 * scale, fh = ARENA.halfH * 2 * scale;
+    ctx.fillStyle = '#3b1f18';
+    ctx.fillRect(fx, fy, fw, fh);
+    ctx.strokeStyle = '#7c3f2c';
+    ctx.lineWidth = 3;
+    ctx.strokeRect(fx, fy, fw, fh);
+
+    // Tactical Grid Lines (4m spacing)
+    ctx.strokeStyle = 'rgba(255, 190, 150, 0.06)';
+    ctx.lineWidth = 1;
+    for (let x = -ARENA.halfW; x <= ARENA.halfW; x += 4) {
+      ctx.beginPath(); ctx.moveTo(toScreenX(x), fy); ctx.lineTo(toScreenX(x), fy + fh); ctx.stroke();
+    }
+    for (let y = -ARENA.halfH; y <= ARENA.halfH; y += 4) {
+      ctx.beginPath(); ctx.moveTo(fx, toScreenY(y)); ctx.lineTo(fx + fw, toScreenY(y)); ctx.stroke();
+    }
+
+    // Roil Tectonic Hazard Zones (Telegraph 8-10s, Erupt 10-15s)
+    ARENA.roilNodes.forEach(n => {
+      const sx = toScreenX(n.x), sy = toScreenY(n.y), sr = n.r * scale;
+      ctx.beginPath();
+      ctx.arc(sx, sy, sr, 0, Math.PI * 2);
+      if (state.roilCycle >= 10) {
+        ctx.fillStyle = 'rgba(239, 68, 68, 0.42)';
+        ctx.strokeStyle = '#f97316';
+      } else if (state.roilCycle >= 8) {
+        ctx.fillStyle = 'rgba(245, 158, 11, 0.24)';
+        ctx.strokeStyle = '#fbbf24';
+      } else {
+        ctx.fillStyle = 'rgba(120, 53, 15, 0.16)';
+        ctx.strokeStyle = 'rgba(217, 119, 6, 0.28)';
+      }
+      ctx.fill();
+      ctx.lineWidth = 2;
+      ctx.stroke();
+    });
+
+    // Rift Spawn Gates
+    ARENA.spawners.forEach(sp => {
+      ctx.fillStyle = '#a855f7';
+      ctx.beginPath();
+      ctx.arc(toScreenX(sp.x), toScreenY(sp.y), 1.2 * scale, 0, Math.PI * 2);
+      ctx.fill();
+    });
+
+    // Bunker Blast Door (North-Center) & Flanking Turrets
+    const bd = ARENA.blastDoor;
+    ctx.fillStyle = '#0284c7';
+    ctx.fillRect(toScreenX(bd.x - bd.w / 2), toScreenY(bd.y - bd.h / 2), bd.w * scale, bd.h * scale);
+    ARENA.turrets.forEach(t => {
+      ctx.fillStyle = '#38bdf8';
+      ctx.beginPath();
+      ctx.arc(toScreenX(t.x), toScreenY(t.y), 0.85 * scale, 0, Math.PI * 2);
+      ctx.fill();
+    });
+
+    // Four Floating/Shattered Hedron Pillars
+    ARENA.pillars.forEach(pil => {
+      ctx.fillStyle = '#64748b';
+      ctx.strokeStyle = '#cbd5e1';
+      ctx.lineWidth = 2;
+      const px = toScreenX(pil.x - pil.w / 2), py = toScreenY(pil.y - pil.h / 2);
+      ctx.fillRect(px, py, pil.w * scale, pil.h * scale);
+      ctx.strokeRect(px, py, pil.w * scale, pil.h * scale);
+    });
+
+    // Bullets
+    state.bullets.forEach(b => {
+      ctx.fillStyle = b.friendly ? '#fde047' : '#f87171';
+      ctx.beginPath();
+      ctx.arc(toScreenX(b.x), toScreenY(b.y), b.r * scale, 0, Math.PI * 2);
+      ctx.fill();
+    });
+
+    // Zendikar Goblins
+    state.enemies.forEach(e => {
+      const ex = toScreenX(e.x), ey = toScreenY(e.y), er = e.r * scale;
+      ctx.fillStyle = '#dc2626';
+      ctx.beginPath();
+      ctx.arc(ex, ey, er, 0, Math.PI * 2);
+      ctx.fill();
+      // Mini HP bar
+      ctx.fillStyle = '#450a0a';
+      ctx.fillRect(ex - er, ey - er - 7, er * 2, 4);
+      ctx.fillStyle = '#f87171';
+      ctx.fillRect(ex - er, ey - er - 7, er * 2 * (e.hp / e.maxHp), 4);
+    });
+
+    // Planeswalker (Player)
+    const p = state.player;
+    const px = toScreenX(p.x), py = toScreenY(p.y), pr = p.r * scale;
+    ctx.fillStyle = p.dashTimer > 0 ? '#bae6fd' : '#22c55e';
+    ctx.beginPath();
+    ctx.arc(px, py, pr, 0, Math.PI * 2);
+    ctx.fill();
+    // Aim barrel indicator
+    ctx.strokeStyle = '#ffffff';
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    ctx.moveTo(px, py);
+    ctx.lineTo(px + Math.cos(p.aimAngle) * pr * 1.6, py + Math.sin(p.aimAngle) * pr * 1.6);
+    ctx.stroke();
+
+    // Virtual Touch Twin-Stick Overlays
+    for (const side of ['left', 'right']) {
+      const s = state.sticks[side];
+      if (s.id !== null) {
+        ctx.strokeStyle = 'rgba(255,255,255,0.35)';
+        ctx.lineWidth = 2;
+        ctx.beginPath(); ctx.arc(s.ox, s.oy, STICK_MAX_R, 0, Math.PI * 2); ctx.stroke();
+        ctx.fillStyle = 'rgba(255,255,255,0.5)';
+        ctx.beginPath();
+        ctx.arc(s.ox + s.dx * STICK_MAX_R, s.oy + s.dy * STICK_MAX_R, 20, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+  }
+
+  // --- Main Loop ---
+  let lastTime = performance.now();
+  function loop(now) {
+    const dt = Math.min(0.05, (now - lastTime) / 1000);
+    lastTime = now;
+    update(dt);
+    draw();
+    requestAnimationFrame(loop);
+  }
+
+  resetGame();
+  requestAnimationFrame(loop);
+})();
+</script>
+</body>
+</html>
